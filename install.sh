@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ============================================================================
 #  MineFlareX Installer - Advanced VPS & Hosting Management
-#  Run:  bash <(curl -s https://mineflarex.indevs.in/install.sh)
+#  Run:  bash <(curl -s https://install.axzahost.fun/install.sh)
 # ============================================================================
 set -uo pipefail
 
 MFX_VERSION="1.2.0"
-BASE_URL="${MFX_BASE_URL:-https://mineflarex.indevs.in}"
+BASE_URL="${MFX_BASE_URL:-https://install.axzahost.fun}"
 BOT_REPO="${MFX_BOT_REPO:-https://github.com/mineflarex-collab/Bvm-v1bot.git}"
 PANEL_ZIP_URL="${MFX_PANEL_ZIP:-$BASE_URL/minepanel.zip}"   # panel is installed from this single zip (no GitHub folders needed)
 PANEL_REPO="${MFX_PANEL_REPO:-https://github.com/mineflarex-collab/mineflarex-panel.git}"   # <- your minePanel repo (project root = install.sh + server.js)
@@ -295,7 +295,7 @@ header_full() {
   fi
   box_blank
   box_center "ADVANCED VPS & HOSTING MANAGEMENT" "$WHT$BLD"
-  box_center "v$MFX_VERSION  ·  mineflarex.indevs.in" "$DIM"
+  box_center "v$MFX_VERSION  ·  install.axzahost.fun" "$DIM"
   (( UTF )) && box_center "◆  One command  ·  Full setup  ·  Zero stress  ◆" "$P"
   box_sep
 }
@@ -684,7 +684,7 @@ splash_init() {
   fi
   r=$(( r + L + 1 ))
   spl_type "$r" "ADVANCED VPS & HOSTING MANAGEMENT" "${WHT}${BLD}"
-  v="v$MFX_VERSION  ·  mineflarex.indevs.in"
+  v="v$MFX_VERSION  ·  install.axzahost.fun"
   spl_line $(( r + 1 )) "${#v}" "${DIM}${v}${RST}"
   rw=$(( COLS - 8 )); (( rw > 40 )) && rw=40; (( rw < 12 )) && rw=12
   spl_grow $(( r + 2 )) "$rw"
