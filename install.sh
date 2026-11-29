@@ -752,8 +752,13 @@ preflight() {  # url
   local avail
   avail=$(df -Pk / | awk 'NR==2{print $4}')
   (( avail >= 1048576 )) || { echo "Low disk space: $((avail / 1024)) MB free (need 1024 MB)"; return 1; }
+  if [ -f "$1" ]; then echo "disk $((avail / 1024)) MB free, local file ok"; return 0; fi
+  if [ "$1" = "$PANEL_ZIP_URL" ] && [ -f /root/minepanel.zip ] \
+     && ! curl -fsS --connect-timeout 5 -o /dev/null -I "$1" 2>/dev/null; then
+    echo "disk $((avail / 1024)) MB free, using /root/minepanel.zip"; return 0
+  fi
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 8 --max-time 20 \
-       -r 0-1023 -o /dev/null "$1" || { echo "Cannot reach source: $1"; return 1; }
+       -r 0-1023 -o /dev/null "$1" || { echo "Cannot reach source: $1 (tip: put minepanel.zip in /root)"; return 1; }
   echo "disk $((avail / 1024)) MB free, source reachable"
 }
 
@@ -1248,14 +1253,22 @@ panel_check_os() {
 }
 
 panel_fetch_zip() {  # download minepanel.zip -> $PANEL_DIR (HTTPS only; keeps nothing but the files)
-  [[ $PANEL_ZIP_URL == https://* ]] || { echo "Refusing non-HTTPS zip URL: $PANEL_ZIP_URL"; return 1; }
+  local LOCAL_ZIP=""
+  if [ -f "$PANEL_ZIP_URL" ]; then LOCAL_ZIP="$PANEL_ZIP_URL"
+  elif [ -f /root/minepanel.zip ] && ! curl -fsS --connect-timeout 5 -o /dev/null -I "$PANEL_ZIP_URL" 2>/dev/null; then LOCAL_ZIP=/root/minepanel.zip; fi
+  if [ -z "$LOCAL_ZIP" ]; then
+    [[ $PANEL_ZIP_URL == https://* ]] || { echo "Refusing non-HTTPS zip URL: $PANEL_ZIP_URL"; return 1; }
+  fi
   command -v unzip >/dev/null 2>&1 || { apt_update; apt-get install -y unzip >>"$LOG_FILE" 2>&1; }
   command -v unzip >/dev/null 2>&1 || { echo "unzip could not be installed (see log)"; return 1; }
   local tmp z src
   tmp=$(mktemp -d) || return 1
   z="$tmp/panel.zip"
+  if [ -n "$LOCAL_ZIP" ]; then cp "$LOCAL_ZIP" "$z" || { rm -rf "$tmp"; echo "Cannot read $LOCAL_ZIP"; return 1; }
+  else
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 180 -o "$z" "$PANEL_ZIP_URL" \
-    || { rm -rf "$tmp"; echo "Cannot download $PANEL_ZIP_URL"; return 1; }
+    || { rm -rf "$tmp"; echo "Cannot download $PANEL_ZIP_URL (tip: put minepanel.zip in /root and run again)"; return 1; }
+  fi
   unzip -tq "$z" >/dev/null 2>&1 || { rm -rf "$tmp"; echo "Downloaded file is not a valid zip (wrong link?)"; return 1; }
   unzip -q "$z" -d "$tmp/x" || { rm -rf "$tmp"; echo "unzip failed"; return 1; }
   src="$tmp/x"
