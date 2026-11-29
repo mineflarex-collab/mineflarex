@@ -40,7 +40,7 @@ BOOT_SOFT=0
 BOOT_TOTAL=5
 BOOT_DONE=0
 SPL_BAR=0; SPL_STAT=0; SPL_CHK=0; SPL_N=0; SPL_PCT=0
-CUR_KEY=""; CUR_TITLE=""; CUR_FN=""; CUR_UPD=""; CUR_REI=""; CUR_USR=""; CUR_INFO=()
+CUR_USR_L=""; CUR_USR_D=""; CUR_KEY=""; CUR_TITLE=""; CUR_FN=""; CUR_UPD=""; CUR_REI=""; CUR_USR=""; CUR_INFO=()
 PANEL_WIPE=0
 BOX_DELAY=0
 BDG=""
@@ -911,7 +911,7 @@ draw_module_menu() {
   box_kv "[2]" "View Log"       "Show recent log lines"
   [ -n "$CUR_UPD" ] && box_kv "[3]" "Update"     "Update to the latest version (data is kept)"
   [ -n "$CUR_REI" ] && box_kv "[4]" "Reinstall"  "Remove and install again from scratch"
-  [ -n "$CUR_USR" ] && box_kv "[5]" "Users"      "Create / delete / view / reset password"
+  [ -n "$CUR_USR" ] && box_kv "[5]" "${CUR_USR_L:-Users}"      "${CUR_USR_D:-Create / delete / view / reset password}"
   [ -n "$CUR_UNI" ] && box_kv "[6]" "Uninstall"  "Remove everything (cannot be undone)"
   box_kv "[B]" "Back"           "Back to Main Menu"
   box_kv "[0]" "Exit"           ""
@@ -1331,6 +1331,19 @@ panel_service() {
   echo "panel did not start - see: journalctl -u minepanel -n 50 --no-pager"; return 1
 }
 
+# Fresh install only: ONE node ("Node 1") with 90% of this VPS's RAM, CPU and disk. Not needed? Admin > Nodes > Delete.
+# scripts/create-default-node.js does nothing when a node exists or when it ran before, so a deleted node never comes back.
+panel_default_node() {
+  local out
+  if out=$( cd "$PANEL_HOME" && runuser -u minepanel -- node $PANEL_NODE_FLAGS scripts/create-default-node.js 2>&1 ); then
+    printf '%s\n' "$(printf '%s' "$out" | tail -n1)"
+  else
+    log "default node failed: $out"
+    echo "skipped - add a node later in Admin > Nodes"
+  fi
+  return 0     # never stops the install
+}
+
 # Last step: asks for the admin email + password on the terminal and creates the account.
 panel_admin() {
   [ -r /dev/tty ] || { echo "no terminal available"; return 1; }
@@ -1463,6 +1476,10 @@ install_mine_panel() {
   fi
   stage "Installing panel files" panel_files || return 1
   stage "Starting panel service" panel_service || return 1
+  if (( ! update )); then
+    STAGE_TOTAL=$(( STAGE_TOTAL + 1 ))
+    stage "Creating node (90% of this VPS)" panel_default_node
+  fi
   if panel_admin_exists; then
     printf '  %s%s%s %-34s %skept (already exists)%s\n' "$GRN" "$OK" "$RST" "Admin account" "$DIM" "$RST"
   else
@@ -1515,6 +1532,10 @@ reinstall_mine_panel() {
   stage "Removing old panel" panel_reinstall_remove || return 1
   stage "Installing panel files" panel_files || return 1
   stage "Starting panel service" panel_service || return 1
+  if (( PANEL_WIPE )); then      # clean install: the node is created again; without a wipe the admin's nodes are kept as they are
+    STAGE_TOTAL=$(( STAGE_TOTAL + 1 ))
+    stage "Creating node (90% of this VPS)" panel_default_node
+  fi
   if panel_admin_exists; then
     printf '  %s%s%s %-34s %skept (already exists)%s\n' "$GRN" "$OK" "$RST" "Admin account" "$DIM" "$RST"
   else
@@ -2193,6 +2214,328 @@ module_cloudflare() {
   done
 }
 
+# ============================================================================
+#  MODULE 4: WINGS NODE  (use this VPS as a panel node, like Pterodactyl Wings)
+#  Panel: Admin > Nodes > Add remote node  ->  gives a subdomain + a token.
+#  Here: installs the wings service on 127.0.0.1:1111. A Cloudflare tunnel public hostname
+#  (e.g. wings.zyexnode.indevs.in -> http://localhost:1111) is how the panel reaches it.
+#  Control it with:  systemctl start|status|restart wings
+# ============================================================================
+WINGS_FQDN=""; WINGS_TOKEN=""
+WINGS_ZIP_URL="${MFX_WINGS_ZIP:-$PANEL_ZIP_URL}"   # wings/ lives inside the same minepanel.zip (a zip with only the wings folder works too)
+WINGS_HOME="${MFX_WINGS_HOME:-/opt/wings}"
+WINGS_ETC=/etc/wings
+WINGS_DATA=/var/lib/wings
+WINGS_PORT="${MFX_WINGS_PORT:-1111}"
+WINGS_UNIT="${MFX_WINGS_UNIT:-/etc/systemd/system/wings.service}"
+WINGS_UNIT="${MFX_WINGS_UNIT:-/etc/systemd/system/wings.service}"
+RB_WINGS_USER_PRE=0
+wings_installed() { [ -f "$WINGS_UNIT" ] && [ -f "$WINGS_HOME/wings.js" ]; }
+wings_env_get()   { sed -n "s/^$1=//p" "$WINGS_ETC/wings.env" 2>/dev/null | head -n1; }
+wings_has_systemd() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
+
+wings_status() {
+  if ! wings_installed; then echo "not installed"; return; fi
+  if systemctl is-active --quiet wings 2>/dev/null; then echo "running"; else echo "installed - stopped"; fi
+}
+
+wings_check_os() {
+  [ "$PM" = apt ] || { echo "Wings Node supports Ubuntu / Debian (apt) only."; return 1; }
+  wings_has_systemd || { echo "systemd is needed for the wings service (this looks like a container without systemd)."; return 1; }
+  echo "apt + systemd"
+}
+
+wings_port_free() {   # a fresh install needs the port; our own wings may already hold it (update)
+  command -v ss >/dev/null 2>&1 || { echo "port check skipped"; return 0; }
+  if ss -ltnH "sport = :$WINGS_PORT" 2>/dev/null | grep -q . && ! systemctl is-active --quiet wings 2>/dev/null; then
+    echo "port $WINGS_PORT is already used by another program (set MFX_WINGS_PORT to use another one)"; return 1
+  fi
+  echo "port $WINGS_PORT is free"
+}
+
+wings_deps() {   # only Node.js 22 (no Python / Java needed to be a node for now)
+  export DEBIAN_FRONTEND=noninteractive
+  apt_update
+  apt-get install -y curl ca-certificates gnupg unzip >>"$LOG_FILE" 2>&1 || { echo "could not install base packages (see log)"; return 1; }
+  local ok=0
+  if command -v node >/dev/null 2>&1; then
+    node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=13)?0:1)' && ok=1
+  fi
+  if [ "$ok" = 0 ]; then
+    curl -fsSL https://deb.nodesource.com/setup_22.x 2>>"$LOG_FILE" | bash - >>"$LOG_FILE" 2>&1 || { echo "Node.js repository setup failed (see log)"; return 1; }
+    apt-get install -y nodejs >>"$LOG_FILE" 2>&1 || { echo "Node.js install failed (see log)"; return 1; }
+  fi
+  echo "node $(node -v)"
+}
+
+wings_fetch() {   # download the zip -> $TMP/wings-src (only the wings/ folder is used)
+  [[ $WINGS_ZIP_URL == https://* ]] || { echo "Refusing non-HTTPS zip URL: $WINGS_ZIP_URL"; return 1; }
+  command -v unzip >/dev/null 2>&1 || { apt_update; apt-get install -y unzip >>"$LOG_FILE" 2>&1; }
+  command -v unzip >/dev/null 2>&1 || { echo "unzip could not be installed (see log)"; return 1; }
+  local tmp z f
+  tmp=$(mktemp -d) || return 1
+  z="$tmp/wings.zip"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 180 -o "$z" "$WINGS_ZIP_URL" \
+    || { rm -rf "$tmp"; echo "Cannot download $WINGS_ZIP_URL"; return 1; }
+  unzip -tq "$z" >/dev/null 2>&1 || { rm -rf "$tmp"; echo "Downloaded file is not a valid zip (wrong link?)"; return 1; }
+  unzip -q "$z" -d "$tmp/x" || { rm -rf "$tmp"; echo "unzip failed"; return 1; }
+  f=$(find "$tmp/x" -type f -name wings.js -path '*wings/wings.js' | head -n1)
+  [ -n "$f" ] || f=$(find "$tmp/x" -maxdepth 2 -type f -name wings.js | head -n1)
+  [ -n "$f" ] || { rm -rf "$tmp"; echo "wings.js not found in the zip (put the wings folder in $WINGS_ZIP_URL)"; return 1; }
+  rm -rf "$TMP/wings-src"; mkdir -p "$TMP/wings-src" && cp -a "$(dirname "$f")"/. "$TMP/wings-src"/ || { rm -rf "$tmp"; echo "copy failed"; return 1; }
+  rm -rf "$tmp"
+  node --check "$TMP/wings-src/wings.js" 2>>"$LOG_FILE" || { echo "wings.js has a syntax error (broken download?)"; return 1; }
+  echo "wings $(sed -n "s/^const VERSION = '\(.*\)';/\1/p" "$TMP/wings-src/wings.js" | head -n1) downloaded"
+}
+
+wings_ask() {   # foreground: node subdomain + token. MFX_WINGS_FQDN / MFX_WINGS_TOKEN skip the questions.
+  [ -r /dev/tty ] || { echo "no terminal available"; return 1; }
+  local re_host='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' raw h t
+  h=${MFX_WINGS_FQDN:-}; t=${MFX_WINGS_TOKEN:-}
+  printf '  %s%sNode details%s %s(from the panel: Admin > Nodes > your node > Setup)%s\n\n' "$P" "$BLD" "$RST" "$DIM" "$RST"
+  h=$(printf '%s' "$h" | tr 'A-Z' 'a-z')
+  while ! [[ $h =~ $re_host ]]; do
+    printf '  %sNode subdomain%s %s(e.g. wings.zyexnode.indevs.in - empty = cancel)%s\n  %s>%s ' "$WHT" "$RST" "$DIM" "$RST" "$WHT" "$RST" >/dev/tty
+    IFS= read -r raw </dev/tty
+    h=$(printf '%s' "$raw" | awk '{print $NF}' | tr 'A-Z' 'a-z'); h=${h#https://}; h=${h%%/*}
+    [ -n "$h" ] || { printf '  %sNo subdomain entered - cancelled.%s\n' "$YEL" "$RST"; return 1; }
+    [[ $h =~ $re_host ]] || printf '  %sThat is not a host name (use only the subdomain, no port or path).%s\n\n' "$YEL" "$RST"
+  done
+  while ! [[ $t =~ ^mfxw_[A-Za-z0-9]{32,128}$ ]]; do
+    printf '  %sNode token%s %s(starts with mfxw_ - hidden, empty = cancel)%s\n  %s>%s ' "$WHT" "$RST" "$DIM" "$RST" "$WHT" "$RST" >/dev/tty
+    IFS= read -rs raw </dev/tty; printf '\n' >/dev/tty
+    t=$(printf '%s' "$raw" | awk '{print $NF}')
+    [ -n "$t" ] || { printf '  %sNo token entered - cancelled.%s\n' "$YEL" "$RST"; return 1; }
+    [[ $t =~ ^mfxw_[A-Za-z0-9]{32,128}$ ]] || printf '  %sThat does not look like a node token. Copy it again from the panel.%s\n\n' "$YEL" "$RST"
+  done
+  WINGS_FQDN=$h; WINGS_TOKEN=$t
+  printf '  %s%s%s Subdomain %s, token received (%s characters)\n' "$GRN" "$OK" "$RST" "$WINGS_FQDN" "${#WINGS_TOKEN}"
+  return 0
+}
+
+wings_files() {   # code -> /opt/wings (owned by root: the wings user can run it, not change it)
+  id wings >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$WINGS_DATA" --shell /usr/sbin/nologin wings || { echo "could not create user wings"; return 1; }
+  mkdir -p "$WINGS_HOME" "$WINGS_DATA" || return 1
+  find "$WINGS_HOME" -mindepth 1 -delete 2>/dev/null
+  cp -a "$TMP/wings-src"/. "$WINGS_HOME"/ || { echo "copy failed"; return 1; }
+  chown -R root:root "$WINGS_HOME"; chmod -R go-w "$WINGS_HOME"
+  chown wings:wings "$WINGS_DATA"; chmod 750 "$WINGS_DATA"
+  echo "installed in $WINGS_HOME"
+}
+
+wings_config() {   # /etc/wings/wings.env  (root only; systemd passes it to the service). An update keeps the existing file.
+  mkdir -p "$WINGS_ETC" && chmod 750 "$WINGS_ETC" || return 1
+  if [ -n "$WINGS_TOKEN" ]; then
+    ( umask 077; printf '# MineFlareX Wings - written by the installer. Restart after changes: systemctl restart wings\nWINGS_HOST=127.0.0.1\nWINGS_PORT=%s\nWINGS_FQDN=%s\nWINGS_DATA=%s\nWINGS_TOKEN=%s\n' \
+      "$WINGS_PORT" "$WINGS_FQDN" "$WINGS_DATA" "$WINGS_TOKEN" >"$WINGS_ETC/wings.env" ) || { echo "could not write $WINGS_ETC/wings.env"; return 1; }
+    chmod 600 "$WINGS_ETC/wings.env"; chown root:root "$WINGS_ETC/wings.env"
+    echo "config written to $WINGS_ETC/wings.env (mode 600)"
+  else
+    [ -f "$WINGS_ETC/wings.env" ] || { echo "no config found: run Reinstall to enter subdomain + token"; return 1; }
+    echo "existing config kept"
+  fi
+}
+
+wings_service() {
+  local node; node=$(command -v node) || { echo "node not found"; return 1; }
+  cat >"$WINGS_UNIT" <<UNIT
+[Unit]
+Description=MineFlareX Wings (panel node daemon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wings
+Group=wings
+WorkingDirectory=$WINGS_HOME
+EnvironmentFile=$WINGS_ETC/wings.env
+ExecStart=$node $WINGS_HOME/wings.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=$WINGS_DATA
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable wings >/dev/null 2>&1
+  systemctl restart wings || { echo "systemctl restart wings failed - see: journalctl -u wings -n 50 --no-pager"; return 1; }
+  echo "service wings enabled and started"
+}
+
+wings_verify() {   # the daemon must answer on localhost with the token
+  local i code tok port
+  tok=$(wings_env_get WINGS_TOKEN); port=$(wings_env_get WINGS_PORT); port=${port:-$WINGS_PORT}
+  for i in $(seq 1 20); do
+    code=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -s -m 3 -K - -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/health" 2>/dev/null)
+    [ "$code" = 200 ] && { echo "wings answers on 127.0.0.1:$port"; return 0; }
+    sleep 1
+  done
+  echo "wings did not answer - see: journalctl -u wings -n 50 --no-pager"; return 1
+}
+
+wings_public_code() {   # HTTP code of https://<subdomain>/api/health with the token ("000" = not reachable)
+  local h tok; h=$(wings_env_get WINGS_FQDN); tok=$(wings_env_get WINGS_TOKEN)
+  [ -n "$h" ] || { echo 000; return; }
+  local code
+  code=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -s -m 8 -K - -o /dev/null -w '%{http_code}' "https://$h/api/health" 2>/dev/null)
+  echo "${code:-000}"   # curl prints 000 itself when it cannot connect
+}
+
+wings_open_hint() {
+  local h port code; h=$(wings_env_get WINGS_FQDN); port=$(wings_env_get WINGS_PORT); port=${port:-$WINGS_PORT}
+  printf '\n'
+  code=$(wings_public_code)
+  if [ "$code" = 200 ]; then
+    printf '  %s%s%s Tunnel works: https://%s reaches wings. The node shows ONLINE in the panel within 15 seconds.\n' "$GRN" "$OK" "$RST" "$h"
+  else
+    printf '  %sNext: in your Cloudflare tunnel add a public hostname (Zero Trust > Networks > Tunnels):%s\n' "$DIM" "$RST"
+    printf '    %sHostname %s   Service HTTP -> localhost:%s%s\n' "$WHT" "$h" "$port" "$RST"
+    cf_installed || printf '  %sNo tunnel on this VPS yet: main menu > [4] CLOUDFLARE installs it with your tunnel token.%s\n' "$DIM" "$RST"
+    printf '  %s(public check now: HTTP %s - it turns 200 once the hostname points to localhost:%s)%s\n' "$DIM" "$code" "$port" "$RST"
+  fi
+  printf '  %sControl wings:%s\n    %ssystemctl start wings   |   systemctl status wings   |   systemctl restart wings%s\n    %sjournalctl -u wings -f   (live log)   |   menu [5] shows the status here%s\n' "$DIM" "$RST" "$WHT" "$RST" "$DIM" "$RST"
+}
+
+wings_remove_service() {
+  systemctl stop wings >>"$LOG_FILE" 2>&1 || true
+  systemctl disable wings >>"$LOG_FILE" 2>&1 || true
+  rm -f "$WINGS_UNIT"
+  systemctl daemon-reload >>"$LOG_FILE" 2>&1 || true
+  echo "wings service stopped and removed"
+}
+wings_remove_files() { app_remove_dir "$WINGS_HOME"; app_remove_dir "$WINGS_ETC"; app_remove_dir "$WINGS_DATA"; }
+wings_remove_user() {
+  id wings >/dev/null 2>&1 || { echo "no system user to remove"; return 0; }
+  userdel -f wings >>"$LOG_FILE" 2>&1 || userdel wings >>"$LOG_FILE" 2>&1 || { echo "could not remove user wings (see log)"; return 1; }
+  echo "user wings removed"
+}
+rb_wings_fresh() {   # Ctrl+C during a first install: remove what this run created
+  wings_remove_service; rm -rf "${WINGS_HOME:?}" "${WINGS_ETC:?}" "${WINGS_DATA:?}"
+  (( RB_WINGS_USER_PRE )) || wings_remove_user
+  rm -f "$STATE_DIR/wings-node.installed"; rmdir "$INSTALL_ROOT" 2>/dev/null
+  echo "half-done install removed"; return 0
+}
+rb_wings_update() { systemctl start wings >>"$LOG_FILE" 2>&1; echo "wings started again"; return 0; }
+
+wings_flow() {   # fresh | update   (STAGE_TOTAL is set by the caller)
+  local mode=$1
+  printf '\n'
+  stage "Preflight: disk & network" preflight "$WINGS_ZIP_URL" || return 1
+  stage "Checking system (Ubuntu / Debian)" wings_check_os || return 1
+  stage "Installing Node.js" wings_deps || return 1
+  stage "Downloading wings" wings_fetch || return 1
+  if [ "$mode" = fresh ]; then
+    stage "Checking port $WINGS_PORT" wings_port_free || return 1
+    stage_fg "Subdomain + node token" wings_ask || { WINGS_TOKEN=""; return 1; }
+  fi
+  stage "Installing wings files" wings_files || return 1
+  stage "Writing config" wings_config || { WINGS_TOKEN=""; return 1; }
+  WINGS_TOKEN=""
+  stage "Starting wings service" wings_service || return 1
+  stage "Verifying wings" wings_verify || return 1
+  mark_installed wings-node
+  wings_open_hint
+  return 0
+}
+
+install_wings() {
+  if wings_installed; then
+    printf '  %s%s%s Wings is already installed - this will UPDATE it (config and token are kept).\n' "$YEL" "$WRN" "$RST"
+    ask_yn "Update now?" || return 2
+    update_wings; return $?
+  fi
+  STAGE_TOTAL=10; STAGE_DONE=0
+  RB_WINGS_USER_PRE=0; id wings >/dev/null 2>&1 && RB_WINGS_USER_PRE=1
+  ROLLBACK_FN=rb_wings_fresh
+  wings_flow fresh
+}
+
+update_wings() {
+  wings_installed || { printf '  %s%s%s Wings is not installed - use Start Install first.\n' "$YEL" "$WRN" "$RST"; return 1; }
+  STAGE_TOTAL=8; STAGE_DONE=0
+  ABORT_MSG="Update cancelled - run Update again to finish. Your config was kept."
+  ROLLBACK_FN=rb_wings_update
+  wings_flow update
+}
+
+reinstall_wings() {
+  STAGE_TOTAL=12; STAGE_DONE=0
+  printf '  %sThis removes the wings service and config, then installs it again.%s\n' "$DIM" "$RST"
+  printf '  %sYou need the subdomain + node token again (use this after "New token" in the panel).%s\n' "$DIM" "$RST"
+  ask_yn "Reinstall Wings now?" || return 2
+  ABORT_MSG="Reinstall was interrupted - run Install again to finish it."
+  RB_WINGS_USER_PRE=1
+  printf '\n'
+  stage "Stopping + removing old wings" wings_remove_service || return 1
+  stage "Removing old files" wings_remove_files || return 1
+  ROLLBACK_FN=rb_wings_fresh
+  wings_flow fresh
+}
+
+uninstall_wings() {
+  STAGE_TOTAL=4; STAGE_DONE=0
+  ABORT_MSG="Uninstall was interrupted - run Uninstall again to finish."
+  if ! wings_installed && [ ! -e "$WINGS_HOME" ] && [ ! -e "$WINGS_ETC" ] && ! id wings >/dev/null 2>&1; then
+    printf '  %s%s%s Wings is not installed - nothing to remove.\n' "$YEL" "$WRN" "$RST"; return 1
+  fi
+  printf '  %sThis stops wings and DELETES %s, %s and %s.%s\n' "$RED" "$WINGS_HOME" "$WINGS_ETC" "$WINGS_DATA" "$RST"
+  printf '  %sThe node shows OFFLINE in the panel afterwards (delete it there too). Node.js stays installed.%s\n\n' "$DIM" "$RST"
+  ask_yn "Uninstall Wings now?" || return 2
+  printf '\n'
+  stage "Stopping wings service" wings_remove_service || return 1
+  stage "Deleting wings files + config" wings_remove_files || return 1
+  stage "Removing system user" wings_remove_user || return 1
+  stage "Cleaning leftovers" uni_leftovers wings-node || return 1
+  return 0
+}
+
+wings_status_screen() {   # [5] in the Wings menu: live status + start / restart / stop
+  local k
+  while true; do
+    REDRAW=""
+    header_small "WINGS NODE - STATUS"
+    box_row "Service : $(wings_status)" "$DIM"
+    box_row "Local   : 127.0.0.1:$(wings_env_get WINGS_PORT)" "$DIM"
+    box_row "Public  : https://$(wings_env_get WINGS_FQDN)" "$DIM"
+    box_bot
+    printf '\n'
+    if wings_installed; then
+      systemctl status wings --no-pager -n 6 2>&1 | cut -c1-$((COLS - 4)) | sed 's/^/  /'
+      printf '\n  %sPublic tunnel check:%s HTTP %s %s(200 = the panel can reach this node)%s\n' "$DIM" "$RST" "$(wings_public_code)" "$DIM" "$RST"
+    else
+      printf '  %sWings is not installed.%s\n' "$YEL" "$RST"
+    fi
+    printf '\n  %s[S]%s start   %s[R]%s restart   %s[X]%s stop   %s[any other key]%s back  ' "$WHT" "$DIM" "$WHT" "$DIM" "$WHT" "$DIM" "$WHT" "$RST"
+    read_key || exit 0
+    case $KEY in
+      s|S) systemctl start wings >>"$LOG_FILE" 2>&1; sleep 1 ;;
+      r|R) systemctl restart wings >>"$LOG_FILE" 2>&1; sleep 1 ;;
+      x|X) systemctl stop wings >>"$LOG_FILE" 2>&1; sleep 1 ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+module_wings_node() {
+  CUR_INFO=("Wings Node (use this VPS as a panel node, like Pterodactyl)"
+            "Needs  : subdomain + token from Admin > Nodes > Add remote node"
+            "Steps  : install Node.js, start wings on 127.0.0.1:$WINGS_PORT"
+            "Tunnel : Cloudflare public hostname -> http://localhost:$WINGS_PORT"
+            "Control: systemctl start | status | restart wings  (menu [5])"
+            "Update : [3] keeps config  -  [4] Reinstall asks the token again"
+            "Uninst : [6] removes wings (Node.js stays)")
+  CUR_USR_L="Status"; CUR_USR_D="Live status, start / restart / stop wings"
+  module_menu wings-node "WINGS NODE" install_wings update_wings reinstall_wings wings_status_screen uninstall_wings
+  CUR_USR_L=""; CUR_USR_D=""
+}
+
 # ----------------------------------------------------------------------------
 #  Welcome + main menu
 # ----------------------------------------------------------------------------
@@ -2249,12 +2592,13 @@ draw_main_menu() {
   box_blank
   box_grad "SELECT AN OPTION"
   box_blank
-  local i1="" i2="" i3="" i4="" i0="" st
-  if (( UTF )); then i1="◆ "; i2="▣ "; i3="❖ "; i4="◉ "; i0="✕ "; fi
+  local i1="" i2="" i3="" i4="" i5="" i0="" st
+  if (( UTF )); then i1="◆ "; i2="▣ "; i3="❖ "; i4="◉ "; i5="◈ "; i0="✕ "; fi
   box_kv "[1]" "${i1}BVM VPS BOT"   "VPS automation bot"
   box_kv "[2]" "${i2}MINE PANEL"    "Minecraft + Bot hosting panel"
   box_kv "[3]" "${i3}BVM PANEL"     "Web panel for the BVM bot"
   box_kv "[4]" "${i4}CLOUDFLARE"    "Tunnel (install / reinstall / uninstall)"
+  box_kv "[5]" "${i5}WINGS NODE"    "Use this VPS as a panel node"
   box_blank
   box_sep
   if [ -d "$BOT_DIR/.git" ]; then mm_status "BVM VPS BOT" "installed" 1; else mm_status "BVM VPS BOT" "not installed" 0; fi
@@ -2264,12 +2608,14 @@ draw_main_menu() {
   if bvmp_installed; then mm_status "BVM PANEL" "installed" 1; else mm_status "BVM PANEL" "not installed" 0; fi
   st=$(cf_status)
   case $st in *"not installed"*) mm_status "CLOUDFLARE" "not installed" 0 ;; *"tunnel running"*) mm_status "CLOUDFLARE" "tunnel running" 1 ;; *) mm_status "CLOUDFLARE" "$st" 2 ;; esac
+  st=$(wings_status)
+  case $st in "not installed") mm_status "WINGS NODE" "not installed" 0 ;; running) mm_status "WINGS NODE" "running" 1 ;; *) mm_status "WINGS NODE" "$st" 2 ;; esac
   box_sep
   box_kv "[0]" "${i0}EXIT" ""
   box_row "Just press the number - no Enter needed" "$DIM"
   box_bot
   [ -n "$MSG" ] && printf '\n%*s%s%s%s\n' "$PAD" '' "$RED" "$MSG" "$RST"
-  printf '\n%*s%sEnter choice [1-4, 0=Exit]:%s ' "$PAD" '' "$P$BLD" "$RST"
+  printf '\n%*s%sEnter choice [1-5, 0=Exit]:%s ' "$PAD" '' "$P$BLD" "$RST"
 }
 
 main_menu() {
@@ -2304,10 +2650,11 @@ main_menu() {
       2) module_mine_panel ;;
       3) module_bvm_panel ;;
       4) module_cloudflare ;;
+      5) module_wings_node ;;
       0|q|Q) do_exit ;;
-      $'\e') drain_esc; MSG="Invalid input. Please press 1, 2, 3, 4 or 0." ;;
-      "") MSG="Please press 1, 2, 3, 4 or 0." ;;
-      *) MSG="Invalid option '${KEY//[^[:print:]]/?}'. Please press 1, 2, 3, 4 or 0." ;;
+      $'\e') drain_esc; MSG="Invalid input. Please press 1, 2, 3, 4, 5 or 0." ;;
+      "") MSG="Please press 1, 2, 3, 4, 5 or 0." ;;
+      *) MSG="Invalid option '${KEY//[^[:print:]]/?}'. Please press 1, 2, 3, 4, 5 or 0." ;;
     esac
   done
 }
