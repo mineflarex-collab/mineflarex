@@ -1289,14 +1289,41 @@ panel_check_src() {
   echo "panel files found"
 }
 
+java_major() {   # major version of a java binary, empty when unknown
+  "$1" -version 2>&1 | awk -F'"' '/version/ {split($2,v,"."); print (v[1]=="1"?v[2]:v[1]); exit}'
+}
+
+java_install() {   # Paper / Minecraft 26.1+ needs Java 25 or newer
+  local cur; cur=$(java_major "$(command -v java 2>/dev/null || echo /nonexistent)")
+  if [ -n "$cur" ] && [ "$cur" -ge 25 ] 2>/dev/null; then log "Java $cur already installed"; return 0; fi
+  # 1) distro package (Ubuntu 25.10+/Debian with Java 25 available)
+  if apt-get install -y openjdk-25-jre-headless >>"$LOG_FILE" 2>&1; then
+    cur=$(java_major "$(command -v java)"); [ "${cur:-0}" -ge 25 ] 2>/dev/null && { log "Java 25 installed from apt"; return 0; }
+  fi
+  # 2) Eclipse Temurin 25 tarball -> /opt/java25 (works on any Linux)
+  local arch
+  case "$(uname -m)" in
+    x86_64|amd64) arch=x64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) log "unsupported CPU for Java 25: $(uname -m)"; return 1 ;;
+  esac
+  local tmp; tmp=$(mktemp /tmp/jre25.XXXXXX.tar.gz) || return 1
+  curl -fsSL "https://api.adoptium.net/v3/binary/latest/25/ga/linux/$arch/jre/hotspot/normal/eclipse" -o "$tmp" >>"$LOG_FILE" 2>&1 \
+    || { rm -f "$tmp"; log "Java 25 download failed"; return 1; }
+  rm -rf /opt/java25 && mkdir -p /opt/java25 \
+    && tar -xzf "$tmp" -C /opt/java25 --strip-components=1 || { rm -f "$tmp"; log "Java 25 extract failed"; return 1; }
+  rm -f "$tmp"
+  [ -x /opt/java25/bin/java ] || return 1
+  ln -sf /opt/java25/bin/java /usr/local/bin/java   # /usr/local/bin comes before /usr/bin in PATH
+  log "Java 25 installed in /opt/java25 (linked as /usr/local/bin/java)"
+}
+
 panel_deps() {   # Node.js 22 + Python 3 (Python bots) + Java (Minecraft)
   export DEBIAN_FRONTEND=noninteractive
   apt_update
   apt-get install -y curl ca-certificates gnupg openssl python3 python3-pip python3-venv >>"$LOG_FILE" 2>&1 \
     || { echo "could not install base packages (see log)"; return 1; }
-  apt-get install -y openjdk-21-jre-headless >>"$LOG_FILE" 2>&1 \
-    || apt-get install -y openjdk-17-jre-headless >>"$LOG_FILE" 2>&1 \
-    || log "Java could not be installed automatically"
+  java_install || log "Java 25 could not be installed automatically"
   local ok=0
   if command -v node >/dev/null 2>&1; then
     node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=13)?0:1)' && ok=1
@@ -1305,7 +1332,7 @@ panel_deps() {   # Node.js 22 + Python 3 (Python bots) + Java (Minecraft)
     curl -fsSL https://deb.nodesource.com/setup_22.x 2>>"$LOG_FILE" | bash - >>"$LOG_FILE" 2>&1 || { echo "Node.js repository setup failed (see log)"; return 1; }
     apt-get install -y nodejs >>"$LOG_FILE" 2>&1 || { echo "Node.js install failed (see log)"; return 1; }
   fi
-  echo "node $(node -v), $(python3 --version 2>&1 | awk '{print $2}')"
+  echo "node $(node -v), $(python3 --version 2>&1 | awk '{print $2}'), java $(java_major "$(command -v java 2>/dev/null || echo /nonexistent)")"
 }
 
 panel_files() {  # copy the panel to /opt/minepanel; the live .env and data/ (database, servers, bots) are never touched
