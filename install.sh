@@ -2627,6 +2627,92 @@ mm_status() {  # label text state(1 ok / 2 warn / 0 off)
   box_raw_l "${DIM}${lab}${RST}${c}${dot} ${txt}${RST}" $(( 14 + ${#dot} + 1 + ${#txt} ))
 }
 
+# ----------------------------------------------------------------------------
+#  Keep Alive: background loop that creates, edits and deletes a small file
+# ----------------------------------------------------------------------------
+KA_DIR="$INSTALL_ROOT/keepalive"
+KA_UNIT="/etc/systemd/system/mfx-keepalive.service"
+
+ka_systemd() { [ -d /run/systemd/system ]; }
+ka_pid_ok() { [ -f "$KA_DIR/pid" ] && grep -qs "worker.sh" "/proc/$(cat "$KA_DIR/pid")/cmdline"; }
+ka_running() {
+  if ka_systemd; then systemctl is-active --quiet mfx-keepalive 2>/dev/null; else ka_pid_ok; fi
+}
+
+ka_start() {
+  mkdir -p "$KA_DIR" || return 1
+  cat >"$KA_DIR/worker.sh" <<'KAW'
+#!/usr/bin/env bash
+cd "$(dirname "$0")" || exit 1
+echo $$ > pid
+while true; do
+  head -c 2048 /dev/urandom | base64 > temp.txt; sleep 20
+  date >> temp.txt; sleep 20
+  rm -f temp.txt; sleep 20
+done
+KAW
+  if ka_systemd; then
+    cat >"$KA_UNIT" <<KAU
+[Unit]
+Description=MineFlareX Keep Alive
+
+[Service]
+ExecStart=/usr/bin/env bash $KA_DIR/worker.sh
+Restart=always
+Nice=19
+
+[Install]
+WantedBy=multi-user.target
+KAU
+    systemctl daemon-reload && systemctl enable --now mfx-keepalive >>"$LOG_FILE" 2>&1
+  elif ! ka_pid_ok; then
+    nohup setsid bash "$KA_DIR/worker.sh" >/dev/null 2>&1 </dev/null &
+    sleep 1
+    ka_pid_ok
+  fi
+}
+
+ka_stop() {
+  if ka_systemd; then
+    [ -f "$KA_UNIT" ] && systemctl disable --now mfx-keepalive >>"$LOG_FILE" 2>&1
+    rm -f "$KA_UNIT"; systemctl daemon-reload
+  elif ka_pid_ok; then
+    kill -- "-$(cat "$KA_DIR/pid")" 2>/dev/null
+  fi
+  rm -rf "$KA_DIR"
+}
+
+draw_ka_menu() {
+  header_small "KEEP ALIVE"
+  if ka_running; then box_info "Status" "running"; else box_info "Status" "stopped"; fi
+  box_sep
+  box_kv "[1]" "Start" "Run in background"
+  box_kv "[2]" "Stop"  "Stop and remove"
+  box_kv "[B]" "Back"  "Back to Main Menu"
+  box_bot
+  [ -n "$MSG" ] && printf '\n%*s%s%s%s\n' "$PAD" '' "$YEL" "$MSG" "$RST"
+  printf '\n%*s%sEnter choice [1-2, B=Back]:%s ' "$PAD" '' "$P$BLD" "$RST"
+}
+
+module_keepalive() {
+  MSG=""
+  while true; do
+    REDRAW=draw_ka_menu
+    draw_ka_menu
+    read_key || exit 0
+    MSG=""
+    case $KEY in
+      1) if [ "$(id -u)" != 0 ]; then MSG="Run the installer as root (sudo)."
+         elif ka_start; then MSG="Keep Alive started."
+         else MSG="Could not start. See $LOG_FILE"; fi ;;
+      2) if [ "$(id -u)" != 0 ]; then MSG="Run the installer as root (sudo)."
+         else ka_stop; MSG="Keep Alive stopped."; fi ;;
+      b|B|0) MSG=""; return 0 ;;
+      *) MSG="Please press 1, 2 or B." ;;
+    esac
+  done
+}
+
 draw_main_menu() {
   header_full
   box_blank
@@ -2639,6 +2725,7 @@ draw_main_menu() {
   box_kv "[3]" "${i3}BVM PANEL"     "Web panel for the BVM bot"
   box_kv "[4]" "${i4}CLOUDFLARE"    "Tunnel (install / reinstall / uninstall)"
   box_kv "[5]" "${i5}WINGS NODE"    "Use this VPS as a panel node"
+  box_kv "[6]" "${i5}KEEP ALIVE"    "Background file loop (24/7)"
   box_blank
   box_sep
   if [ -d "$BOT_DIR/.git" ]; then mm_status "BVM VPS BOT" "installed" 1; else mm_status "BVM VPS BOT" "not installed" 0; fi
@@ -2650,12 +2737,13 @@ draw_main_menu() {
   case $st in *"not installed"*) mm_status "CLOUDFLARE" "not installed" 0 ;; *"tunnel running"*) mm_status "CLOUDFLARE" "tunnel running" 1 ;; *) mm_status "CLOUDFLARE" "$st" 2 ;; esac
   st=$(wings_status)
   case $st in "not installed") mm_status "WINGS NODE" "not installed" 0 ;; running) mm_status "WINGS NODE" "running" 1 ;; *) mm_status "WINGS NODE" "$st" 2 ;; esac
+  if ka_running; then mm_status "KEEP ALIVE" "running" 1; else mm_status "KEEP ALIVE" "off" 0; fi
   box_sep
   box_kv "[0]" "${i0}EXIT" ""
   box_row "Just press the number - no Enter needed" "$DIM"
   box_bot
   [ -n "$MSG" ] && printf '\n%*s%s%s%s\n' "$PAD" '' "$RED" "$MSG" "$RST"
-  printf '\n%*s%sEnter choice [1-5, 0=Exit]:%s ' "$PAD" '' "$P$BLD" "$RST"
+  printf '\n%*s%sEnter choice [1-6, 0=Exit]:%s ' "$PAD" '' "$P$BLD" "$RST"
 }
 
 main_menu() {
@@ -2691,10 +2779,11 @@ main_menu() {
       3) module_bvm_panel ;;
       4) module_cloudflare ;;
       5) module_wings_node ;;
+      6) module_keepalive ;;
       0|q|Q) do_exit ;;
-      $'\e') drain_esc; MSG="Invalid input. Please press 1, 2, 3, 4, 5 or 0." ;;
-      "") MSG="Please press 1, 2, 3, 4, 5 or 0." ;;
-      *) MSG="Invalid option '${KEY//[^[:print:]]/?}'. Please press 1, 2, 3, 4, 5 or 0." ;;
+      $'\e') drain_esc; MSG="Invalid input. Please press 1, 2, 3, 4, 5, 6 or 0." ;;
+      "") MSG="Please press 1, 2, 3, 4, 5, 6 or 0." ;;
+      *) MSG="Invalid option '${KEY//[^[:print:]]/?}'. Please press 1, 2, 3, 4, 5, 6 or 0." ;;
     esac
   done
 }
