@@ -45,7 +45,7 @@ PANEL_WIPE=0
 BOX_DELAY=0
 BDG=""
 IN_OP=0; ABORT=0; SPIN_PID=""; ROLLBACK_FN=""; ABORT_MSG=""
-CUR_UNI=""; UNI_BACKUPS=0
+CUR_UNI=""; CUR_CTL=""; UNI_BACKUPS=0
 RB_DIR=""; RB_BACKUP=""; RB_HOME_PRE=0; RB_USER_PRE=0; RB_TMAIL=""
 
 # ----------------------------------------------------------------------------
@@ -918,6 +918,7 @@ draw_module_menu() {
   [ -n "$CUR_REI" ] && box_kv "[4]" "Reinstall"  "Remove and install again from scratch"
   [ -n "$CUR_USR" ] && box_kv "[5]" "${CUR_USR_L:-Users}"      "${CUR_USR_D:-Create / delete / view / reset password}"
   [ -n "$CUR_UNI" ] && box_kv "[6]" "Uninstall"  "Remove everything (cannot be undone)"
+  [ -n "${CUR_CTL:-}" ] && box_kv "[7]" "Panel Control" "Start / stop / restart"
   box_kv "[B]" "Back"           "Back to Main Menu"
   box_kv "[0]" "Exit"           ""
   box_bot
@@ -1005,7 +1006,7 @@ do_exit() {
 
 
 module_menu() {  # key title install_fn [update_fn] [reinstall_fn] [users_fn] [uninstall_fn]  (CUR_INFO set by caller)
-  CUR_KEY=$1; CUR_TITLE=$2; CUR_FN=$3; CUR_UPD=${4:-}; CUR_REI=${5:-}; CUR_USR=${6:-}; CUR_UNI=${7:-}; MSG=""
+  CUR_KEY=$1; CUR_TITLE=$2; CUR_FN=$3; CUR_UPD=${4:-}; CUR_REI=${5:-}; CUR_USR=${6:-}; CUR_UNI=${7:-}; CUR_CTL=${8:-}; MSG=""
   local first=1
   while true; do
     REDRAW=draw_module_menu
@@ -1019,6 +1020,7 @@ module_menu() {  # key title install_fn [update_fn] [reinstall_fn] [users_fn] [u
       4) if [ -n "$CUR_REI" ]; then run_reinstall; else MSG="Invalid option '4'. Use the numbers shown, B or 0."; fi ;;
       5) if [ -n "$CUR_USR" ]; then "$CUR_USR"; else MSG="Invalid option '5'. Use the numbers shown, B or 0."; fi ;;
       6) if [ -n "$CUR_UNI" ]; then run_uninstall; else MSG="Invalid option '6'. Use the numbers shown, B or 0."; fi ;;
+      7) if [ -n "$CUR_CTL" ]; then "$CUR_CTL"; else MSG="Invalid option '7'. Use the numbers shown, B or 0."; fi ;;
       b|B) return 0 ;;
       0|q|Q) do_exit ;;
       $'\e') drain_esc; MSG="Invalid input. Use the numbers shown, B or 0." ;;
@@ -1945,6 +1947,47 @@ uninstall_mine_panel() {
   return 0
 }
 
+# ---- Panel Control: start / stop / restart the minepanel service --------------------------------------------
+draw_panel_ctl_menu() {
+  header_small "PANEL CONTROL"
+  if systemctl is-active --quiet minepanel 2>/dev/null; then box_info "Status" "running"; else box_info "Status" "stopped"; fi
+  box_sep
+  box_kv "[1]" "Start"   "Start the panel"
+  box_kv "[2]" "Stop"    "Stop the panel"
+  box_kv "[3]" "Restart" "Restart the panel"
+  box_kv "[B]" "Back"    "Back to Mine Panel menu"
+  box_bot
+  [ -n "$MSG" ] && printf '\n%*s%s%s%s\n' "$PAD" '' "$YEL" "$MSG" "$RST"
+  printf '\n%*s%sEnter choice [1-3, B=Back]:%s ' "$PAD" '' "$P$BLD" "$RST"
+}
+
+panel_ctl() {   # start|stop|restart
+  if [ "$(id -u)" != 0 ]; then MSG="Run the installer as root (sudo)."; return 1; fi
+  if ! panel_installed; then MSG="Mine Panel is not installed. Use [1] Start Install first."; return 1; fi
+  if ! systemctl "$1" minepanel >>"$LOG_FILE" 2>&1; then MSG="Could not $1 the panel. See: journalctl -u minepanel -n 50"; return 1; fi
+  if [ "$1" = stop ]; then MSG="Panel stopped."; return 0; fi
+  sleep 2
+  if systemctl is-active --quiet minepanel; then MSG="Panel is running."
+  else MSG="Panel did not stay running. See: journalctl -u minepanel -n 50"; return 1; fi
+}
+
+module_panel_control() {
+  MSG=""
+  while true; do
+    REDRAW=draw_panel_ctl_menu
+    draw_panel_ctl_menu
+    read_key || exit 0
+    MSG=""
+    case $KEY in
+      1) panel_ctl start ;;
+      2) panel_ctl stop ;;
+      3) panel_ctl restart ;;
+      b|B|0) MSG=""; return 0 ;;
+      *) MSG="Please press 1, 2, 3 or B." ;;
+    esac
+  done
+}
+
 module_mine_panel() {
   CUR_INFO=("Mine Panel (Minecraft + Bot hosting)"
             "Source : $PANEL_ZIP_URL"
@@ -1953,8 +1996,9 @@ module_mine_panel() {
             "Update : menu [3] keeps all your data"
             "Reinst : [4] fresh install (data kept unless you choose to wipe)"
             "Users  : [5] create / delete / view / reset password"
-            "Uninst : [6] removes panel, data and system user")
-  module_menu mine-panel "MINE PANEL" install_mine_panel update_mine_panel reinstall_mine_panel module_panel_users uninstall_mine_panel
+            "Uninst : [6] removes panel, data and system user"
+            "Control: [7] start / stop / restart")
+  module_menu mine-panel "MINE PANEL" install_mine_panel update_mine_panel reinstall_mine_panel module_panel_users uninstall_mine_panel module_panel_control
 }
 
 # ============================================================================
